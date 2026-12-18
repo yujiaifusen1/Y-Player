@@ -47,6 +47,9 @@ jobs:
   core-tests:
     name: SwiftPM tests
     runs-on: macos-26
+    # 兜底：任何一段单测挂死，别拖满 GitHub 的 6 小时上限（2026-10-12 被拖过两次，
+    # 6 小时才失败，release 直接错过）。60 分钟足够跑完 7 个包（含冷缓存构建）。
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - name: Select Xcode
@@ -66,8 +69,23 @@ jobs:
         run: swift test --package-path Packages/CatVodNet
       - name: CatVodSource tests
         run: swift test --package-path Packages/CatVodSource
+      # CatVodPlayer 是唯一要碰**真实影音栈**的包（AVAssetWriter 现场编 MP4 / AVPlayer /
+      # VideoToolbox）。GitHub 运行器是虚拟机：这类调用在它上面会**阻塞**（2026-10-12 两次
+      # 6 小时挂死，日志停在 `IOServiceMatchingfailed for: AppleM2ScalerParavirtDriver`）——
+      # 相关套件已在测试代码里用 `VideoStackAvailability` 在 CI 上跳过（本地照跑）。
+      #
+      # 再往里一层（2026-10-13 探针矩阵，探针工作流分 6 组实跑）：`MpvEngineTests` 在这台
+      # 虚拟机上会把整个测试进程挂死 —— 单独过滤它：构建完成后零测试输出一直挂；全量跑：
+      # 104 条 started / 0 条 completed，直到 20 分钟步级超时兜底被杀。其余套件 2~3 分钟全绿。
+      # 所以 CI 改**允许清单**：只跑在虚拟机实测跑得通的 16 个套件（A/B/D/E/F 五组探针的并集，
+      # 含 E 组实测覆盖到的 SystemStats* 两个纯映射套件）。`MpvEngineTests` 在本地
+      # （Scripts/release-macos.sh 全量单测）照跑；新增套件先在本地过，再探针验证虚拟机安全后
+      # 加进这份清单。注意过滤词对**同文件套件**也生效（已按「文件 + 类型名」两个口径核对）。
       - name: CatVodPlayer tests
-        run: swift test --package-path Packages/CatVodPlayer
+        timeout-minutes: 20
+        run: |
+          swift test --package-path Packages/CatVodPlayer \
+            --filter "PlaybackScaleModeTests|SpeedSettingTests|MpvEventMappingTests|FFmpegAvailabilityTests|FFmpegEngineTests|FeedStarvationWatchdogTests|MpvAvailabilityTests|PlayerSettingsTests|PlaybackStatsTests|SystemStatsMappingTests|SystemStatsFormatDescriptionTests|LibavAudioRendererTests|LibavAudioSampleBufferTests|LibavSampleBufferTests|LibavSubtitleDecoderTests|LibavVideoRendererTests"
       - name: CatVodStore tests
         run: swift test --package-path Packages/CatVodStore
       # CatVodUI 以前这里只做 `swift build`（注释还写着「没有单测目标」，早已不准）——
@@ -162,7 +180,7 @@ jobs:
           if-no-files-found: error
 
   release:
-    name: Release (unsigned ipa / mac app)
+    name: Release (unsigned ipa / mac zip + dmg + pkg)
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: macos-26
     needs: [build]
@@ -203,20 +221,46 @@ jobs:
             -configuration Release \
             -derivedDataPath build/DerivedData \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
-          cd build/DerivedData/Build/Products/Release && zip -qry ../../../YPlayer-macOS-unsigned.zip YPlayer.app
+          # 层数别再数错：cd 之后是 build/DerivedData/Build/Products/Release，
+          # 要**四层** `..` 才回到 build/ —— v1.0.3 首跑只写了三层，zip 落进
+          # build/DerivedData/，Release 上就少一个 mac 附件（那时缺文件只是 warning）。
+          cd build/DerivedData/Build/Products/Release && zip -qry ../../../../YPlayer-macOS-unsigned.zip YPlayer.app
+      - name: Package macOS DMG (unsigned)
+        run: |
+          STAGE=build/dmg-stage
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE"
+          cp -R build/DerivedData/Build/Products/Release/YPlayer.app "$STAGE/"
+          ln -s /Applications "$STAGE/Applications"
+          hdiutil create -volname "YPlayer ${GITHUB_REF_NAME#v}" -srcfolder "$STAGE" -ov -format UDZO build/YPlayer-macOS-unsigned.dmg
+      - name: Package macOS PKG (unsigned)
+        run: |
+          rm -rf build/pkg-root
+          mkdir -p build/pkg-root
+          cp -R build/DerivedData/Build/Products/Release/YPlayer.app build/pkg-root/
+          pkgbuild --root build/pkg-root --install-location /Applications \
+            --identifier com.YPlayer.cat --version "${GITHUB_REF_NAME#v}" \
+            build/YPlayer-macOS-unsigned.pkg
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
           name: YPlayer-${{ github.ref_name }}
+          # 缺任何一类产物都直接红 —— 别再把「少挂附件」静默放过去。
+          if-no-files-found: error
           path: |
             build/YPlayer-unsigned.ipa
             build/YPlayer-macOS-unsigned.zip
+            build/YPlayer-macOS-unsigned.dmg
+            build/YPlayer-macOS-unsigned.pkg
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          fail_on_unmatched_files: true
           files: |
             build/YPlayer-unsigned.ipa
             build/YPlayer-macOS-unsigned.zip
+            build/YPlayer-macOS-unsigned.dmg
+            build/YPlayer-macOS-unsigned.pkg
           # 正文来自仓库里的发布说明（下载 / 安装 / 本版有什么 / 已知限制都在那儿）——
           # 发下一版先改 `docs/发布说明.md` 再打 tag，别把说明留在这个文件里。
           body_path: docs/发布说明.md
